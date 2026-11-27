@@ -17,3 +17,6 @@ sft_红楼梦,西游记,水浒传,三国演义,聊斋志异,喻世明言,警世�
 /qwen05b-tokenizer
 /kaggle/working/qwen05b-tokenizer
 OnlineRetail-llama3.2-sft.pth
+*.pth
+/ckpt
+*.pth
