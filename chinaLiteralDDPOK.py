@@ -1,13 +1,10 @@
-%%writefile saveSessionDDP.py
-# !pip list webdataset > /dev/null 2>&1 || pip install webdataset
-# !pip list livelossplot > /dev/null 2>&1 || pip install livelossplot
+
 import numpy as np
 import pandas as pd
 import os
 for dirname, _, filenames in os.walk('/kaggle/input'):
     for filename in filenames:
         print(os.path.join(dirname, filename))
-import kagglehub
 import torch, gc
 gc.collect()
 torch.cuda.empty_cache()
@@ -132,7 +129,7 @@ class MultiHeadAttention(nn.Module):
         queries = queries.transpose(1,2)
         values = values.transpose(1,2)
         attn_scores = queries @ keys.transpose(2,3)
-        mask_bool = self.mask.bool()[:num_tokens, :num_tokens]
+        mask_bool = self.mask.bool()[:num_tokens, :num_tokens] # type: ignore
         attn_scores.masked_fill_(mask_bool, -torch.inf)
         if attention_mask is not None:
             extended_mask = attention_mask[:,None, None,:]
@@ -316,6 +313,7 @@ def train_dataTxt():
     print("Training start....\n")
     for epoch in range(4):
         if IS_DDP:
+            assert train_sampler is not None
             train_sampler.set_epoch(epoch)
         model.train()
         for step, batch in enumerate(train_dataloader):

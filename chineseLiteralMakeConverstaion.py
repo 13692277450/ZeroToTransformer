@@ -60,7 +60,16 @@ def main():
     for ck in chunks:
         if len(ck) <80:
             continue
-        event_key = ck[:22].strip("，。！？ ")
+        # Extract event key: try to get chapter title from beginning
+        # Chapter headers typically start with "第一回", "第二回", etc.
+        # Use first 80 characters as event key for better context
+        event_key = ck[:80].strip("，。！？ ").rstrip()
+        # If chunk starts with a chapter marker, extract just the title part
+        if event_key.startswith(("第一回", "第二回", "第三回", "第四回", "第五回", "第六回", "第七回", "第八回", "第九回", "第十回")):
+            # Extract chapter title up to the next period or 40 chars
+            title_match = re.match(r"^(第一回[^。]{0,40}|第二回[^。]{0,40}|第三回[^。]{0,40}|第四回[^。]{0,40}|第五回[^。]{0,40}|第六回[^。]{0,40}|第七回[^。]{0,40}|第八回[^。]{0,40}|第九回[^。]{0,40}|第十回[^。]{0,40})", event_key)
+            if title_match:
+                event_key = title_match.group(1).strip()
         for qt in QUESTION_TEMPLATES[:2]:
             human_q = qt.format(event_key)
             item = {

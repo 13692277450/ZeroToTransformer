@@ -144,9 +144,11 @@ def merge_txt_files(txt_items: list[tuple[str, str]], merge_path: Path):
         if ADD_SOURCE_TITLE:
             # 用文件名（去扩展名）作为小节标题
             title = Path(source_name).stem
-            # blocks.append(f"# {title}\n\n{text}")
+            blocks.append(f"# {title}\n\n{text}")
         else:
             blocks.append(text)
+        blocks.append("\n<|endoftext|>")
+        
 
     merged = MERGE_SEPARATOR.join(blocks).strip()
     merge_path.write_text(merged, encoding="utf-8")

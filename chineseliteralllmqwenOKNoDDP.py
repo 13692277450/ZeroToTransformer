@@ -1063,7 +1063,7 @@ def generate_text2(model, prompt, max_new_tokens=150):
             input_tensor = torch.cat([input_tensor, next_token], dim=-1)
 
             # 遇到 <|im_end|> 或 <|endoftext|> 就停
-              # ✅ 动态判断是否撞到了停止符
+            # ✅ 动态判断是否撞到了停止符
             if next_token.item() in stop_ids:
                 break
 

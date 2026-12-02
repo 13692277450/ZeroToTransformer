@@ -73,7 +73,6 @@ console = Console()
 # 2. 加载 Qwen2.5 的分词器（以 0.5B 版本为例，词表大小约 15 万）
 # trust_remote_code=True 对于 Qwen 系列通常是必须的
 tokenizer = AutoTokenizer.from_pretrained(
-    # "/kaggle/input/datasets/mangzhang/qwen25tokenizer",
     "Qwen/Qwen2.5-0.5B-Instruct", 
     trust_remote_code=True,
     # local_files_onlu=True
@@ -1242,33 +1241,6 @@ base_weight_path = "/kaggle/working/CNLiteral4PLr3e4.pth"
 # # config = GPT_CONFIG_124M
 # model = load_model_with_lora("/kaggle/working/CNLiteral4PLr3e4.pth", "/kaggle/working/lora_sft_weights10epon.pth", NEW_CONFIG)
 
-# #######################################################################################
-# def generate_text(model, prompt, max_new_tokens=50):
-#     # 编码时记得带上特殊 Token
-#     input_ids = tokenizer.encode(prompt, allowed_special={"<|persona|>", "<|user|>", "<|bot|>"})
-#     input_tensor = torch.tensor([input_ids]).to(device)
-    
-#     for _ in range(max_new_tokens):
-#         with torch.no_grad():
-#             idx_cond = input_tensor[:, -1024:]
-#             outputs = model(input_ids=idx_cond)
-#             logits = outputs["logits"][:, -1, :] / 0.4
-            
-#             # Top-K 过滤
-#             top_logits, _ = torch.topk(logits, 50)
-#             logits[logits < top_logits[:, -1]] = float('-inf')
-            
-#             probas = torch.softmax(logits, dim=-1)
-#             next_token = torch.multinomial(probas, num_samples=1)
-            
-#             input_tensor = torch.cat([input_tensor, next_token], dim=-1)
-            
-#             if next_token.item() in (eos_endoftext_id, eos_im_end_id): # 遇到 <|endoftext|> 停止
-#                 break
-                
-#     return tokenizer.decode(input_tensor[0].tolist())
-
-# # 测试
 
 # %% [code] {"jupyter":{"outputs_hidden":false},"execution":{"execution_failed":"2026-11-27T02:28:46.013Z"}}
 # prompt = "薛宝钗的性格特点？"

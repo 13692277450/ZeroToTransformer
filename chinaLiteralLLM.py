@@ -20,7 +20,6 @@ for dirname, _, filenames in os.walk('/kaggle/input'):
 # Use the kagglehub client library to attach Kaggle resources like competitions, datasets, and models to your session
 # Learn more about kagglehub: https://github.com/Kaggle/kagglehub/blob/main/README.md
 
-import kagglehub
 # kagglehub.dataset_download('<owner>/<dataset-slug>')
 import torch, gc
 gc.collect()
@@ -30,7 +29,6 @@ torch.cuda.empty_cache() # 👈 强制清空显存碎片
 
                          
 #=======================================================
-!pip install webdataset livelossplot
 import webdataset as wds
 import json
 import re
