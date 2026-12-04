@@ -38,7 +38,7 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, random_split
 import logging
 from rich.logging import RichHandler
 # from livelossplot import PlotLosses
-from torch.utils.tensorboard import SummaryWriter
+# from torch.utils.tensorboard import SummaryWriter
 # os.environ["HF_ENDPOINT"] = "https://hf-mirror.net"
 # os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
 # 设置http超时
@@ -46,7 +46,7 @@ from transformers import AutoTokenizer
 
 from rich.console import Console
 console = Console()
-import torch_directml
+# import torch_directml
 
 # 拿到Xe核显设备, 微软的技术使用非Geforce显卡，但是已经停止开发了。
 # device = torch_directml.device()
@@ -133,7 +133,22 @@ IS_CUDA = device.type == "cuda"
 IS_MPS = device.type == "mps"
 
 print("Auto Device:", device.type)
+############################ Memory check #############################################
+import psutil
 
+def mem_Check():
+    
+    # 整机系统内存
+    vm = psutil.virtual_memory()
+    print(f"总 RAM:      {vm.total / (1024**3):.2f} GB")
+    print(f"已用 RAM:    {vm.used / (1024**3):.2f} GB")
+    print(f"可用 RAM:    {vm.available / (1024**3):.2f} GB")
+    print(f"使用率:       {vm.percent:.1f} %")
+    
+    # 当前这个 python 进程（你的训练代码）占用
+    proc = psutil.Process()
+    rss_gb = proc.memory_info().rss / (1024**3)
+    print(f"\n当前进程 RSS: {rss_gb:.3f} GB")
 
 ################## Convert Kaggle Time to CN local time #########################
 
@@ -616,6 +631,7 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0): 
             loss.backward()
             # 达到累积步数，才更新参数、步进scheduler
             if (batch_idx + 1) % accum == 0:
+                mem_Check()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
                 scheduler.step()
@@ -623,7 +639,7 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0): 
                 gstep += 1  # ✅ 全局【更新步数】+1，这个就是给scheduler用的gstep
                 # ========== 日志、保存、验证 都用 gstep ==========
                 if (batch_idx + 1) % 20 == 0:
-                    print(f"Time now is ---- , {datetime.now()} , Train Loss: {loss.item()*accum:.4f}, outputs[loss].item() Loss: {outputs['loss'].item():.4f}")
+                    print(f"Time now is ---- , {dtcn(datetime.now())} , Train Loss: {loss.item()*accum:.4f}, outputs[loss].item() Loss: {outputs['loss'].item():.4f}")
                     print(f"*********** epoch={epoch}  lr={optimizer.param_groups[0]['lr']:.2e}  **************")
                     print(f"========== 第 gstep:{gstep} 轮训练完成！ TimeSpend {datetime.now() - start_time}==========")
                     print(f"GPU0 peak: {torch.cuda.max_memory_allocated(0)/1024**3:.2f} GB")

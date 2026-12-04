@@ -20,3 +20,5 @@ OnlineRetail-llama3.2-sft.pth
 *.pth
 /ckpt
 *.pth
+/checkpoints
+/txtToImage
