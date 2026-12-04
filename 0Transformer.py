@@ -77,7 +77,7 @@ GPT_CONFIG_124M = {
     "temperature": 0.7,
     "vocab_size": qwen_vocab_size,
     "qkv_bias": True
-}
+} #dict
 
 MODEL_CONFIGS = {
     "gpt2-small (124M)": {"emb_dim": 768, "n_layers": 12, "n_heads": 12},
@@ -107,6 +107,34 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
 
 # %% [code] {"jupyter":{"outputs_hidden":false}}
+############################ GPU MPS ############################
+
+
+
+def get_auto_device():
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print(f"✅ CUDA: {torch.cuda.get_device_name(device)}")
+    elif torch.backends.mps.is_available() and torch.backends.mps.is_built():
+        device = torch.device("mps")
+        print("✅ MPS Apple Silicon")
+    else:
+        try:
+            import torch_directml
+            device = torch_directml.device()
+            print("✅ DirectML")
+        except:
+            device = torch.device("cpu")
+            print("⚠️ CPU")
+    return device
+
+device = get_auto_device()
+IS_CUDA = device.type == "cuda"
+IS_MPS = device.type == "mps"
+
+print("Auto Device:", device.type)
+
+
 ################## Convert Kaggle Time to CN local time #########################
 
 from datetime import datetime, timezone, timedelta
@@ -115,7 +143,7 @@ from zoneinfo import ZoneInfo  # Python 3.9+
 CN_TZ = ZoneInfo("Asia/Shanghai")  # or timezone(timedelta(hours=8))
 
 def dtcn(dt):
-    if isinstance(dt, (int, float)):
+    if isinstance(dt, (int, float)): #类型判断
         dt = datetime.fromtimestamp(dt, tz=timezone.utc)
     elif isinstance(dt, str):
         dt = datetime.fromisoformat(dt)  # handle Z
@@ -337,7 +365,7 @@ class GPT_MODEL(torch.nn.Module):
 
         loss = None
         if labels is not None:
-            shift_logits = logits[:, :-1, :].contiguous()
+            shift_logits = logits[:, :-1, :].contiguous() # 和collate_fn里移位一致，只有一次移位
             shift_labels = labels[:, 1:].contiguous()
             valid_targets = shift_labels != -100
             if not valid_targets.any():
@@ -540,7 +568,7 @@ from torch.utils.data import DataLoader
 from datetime import datetime
 
 
-def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
+def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0): #`local_rank`：**当前机器内部，这一张 GPU 的编号**。
     epochs = 4
     accum = 16
 
@@ -552,11 +580,11 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
     )
 
     # total_steps：【参数更新总步数】= 总batch / 累积数 * epoch
-    total_update_steps  = math.ceil(len(train_dataloader) / accum) * epochs
+    total_update_steps  = math.ceil(len(train_dataloader) / accum) * epochs #**一共会执行多少次参数更新（optimizer.step）**，也就是你常说的 `gstep` 的总步数
     warmup_steps = max(100,min(200, total_update_steps // 10))
     cosine_steps = max(1, total_update_steps - warmup_steps)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.1 )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.1 ) #
     warmup_sched = LinearLR(optimizer, start_factor=0.001, end_factor=1.0, total_iters=warmup_steps)
     cosine_sched = CosineAnnealingLR(optimizer, T_max=cosine_steps, eta_min=3e-5)
     scheduler = SequentialLR(
@@ -585,6 +613,7 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
             loss = outputs["loss"]
             # 梯度累积：loss要除以accum
             loss = loss / accum
+            loss.backward()
             # 达到累积步数，才更新参数、步进scheduler
             if (batch_idx + 1) % accum == 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -736,7 +765,7 @@ def save_model():
 
     logger.info(f"Model saved to {file_name}")
 
-##########################MAIN############################
+########################## MAIN ############################
 
 if __name__ == '__main__':
     # logger.info("Starting the prepare data...")
@@ -747,3 +776,409 @@ if __name__ == '__main__':
 
     logger.info("Starting the save model...")
     save_model()
+
+########################## LORA ############################
+
+##Train sft lora test kv
+
+import torch
+import torch.nn as nn
+import math
+import json
+import os
+from torch.utils.data import Dataset, DataLoader
+from functools import partial
+
+
+
+
+# ===================== 2. LoRA 核心类 =====================
+class LoRALayer(nn.Module):
+    def __init__(self, in_dim, out_dim, rank=8, alpha=16):
+        super().__init__()
+        self.scaling = alpha / rank
+        # A 矩阵用正态分布初始化，必须非常小
+        self.A = nn.Parameter(torch.randn(in_dim, rank) * 0.001)
+        # B 矩阵初始化为 0
+        self.B = nn.Parameter(torch.zeros(rank, out_dim))
+
+    def forward(self, x):
+        return (x @ self.A @ self.B) * self.scaling
+
+class LinearWithLoRA(nn.Module):
+    def __init__(self, linear, rank=8, alpha=16):
+        super().__init__()
+        self.linear = linear
+        # 冻结原始权重
+        for param in self.linear.parameters():
+            param.requires_grad = False
+        self.lora = LoRALayer(linear.in_features, linear.out_features, rank, alpha)
+
+    def forward(self, x):
+        return self.linear(x) + self.lora(x)
+
+# 递归替换模型中所有的 Linear 层
+# def apply_lora_to_model(model, rank=8, alpha=16):
+#     for name, module in model.named_children():
+#         if isinstance(module, nn.Linear):
+#             setattr(model, name, LinearWithLoRA(module, rank, alpha))
+#         elif isinstance(module, (nn.ModuleList, nn.Sequential)):
+#             apply_lora_to_model(module, rank, alpha)
+#         else:
+#             apply_lora_to_model(module, rank, alpha)
+#     return model
+
+
+def apply_lora_to_model(model, rank=8, alpha=16, exclude=("out_head")):
+    for name, module in model.named_children():
+        if isinstance(module, nn.Linear) and name not in exclude:
+            setattr(model, name, LinearWithLoRA(module, rank, alpha))
+        else:
+            apply_lora_to_model(module, rank=rank, alpha=alpha, exclude=exclude)
+    return model
+
+
+    
+# ===================== 3. Dataset 与 Collate =====================
+class SFTDataset(Dataset):
+    def __init__(self, json_path, tokenizer):
+        with open(json_path, "r", encoding="utf-8") as f:
+            self.data = json.load(f)
+        self.tokenizer = tokenizer
+        # self.allowed_special = {"<|persona|>", "<|user|>", "<|bot|>", "<|endoftext|>"}
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        sys_msg = item.get("system", "你是一个历史专家")
+        user_msg = item.get("instruction", "")
+        bot_msg = item.get("output", "")
+
+        messages = [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": bot_msg},
+
+        ]
+        
+        # text = f"<|persona|>{sys_msg}<|user|>{user_msg}<|bot|>{bot_msg}<|endoftext|>"
+        text = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False
+        )
+        ids = self.tokenizer.encode(text)
+        return torch.tensor(ids, dtype=torch.long)
+
+def collate_fn_sft(batch, tokenizer):
+    pad_id = tokenizer.pad_token_id
+    max_len = min(max(len(ids) for ids in batch), 512)
+    padded_ids, masks, labels = [], [], []
+    for ids in batch:
+        ids = ids[:max_len]
+        seq_len = len(ids)
+        pad_len = max_len - seq_len
+        padded = ids.tolist() + [pad_id] * pad_len
+        mask = [1] * seq_len + [0] * pad_len
+        label = [-100] * max_len
+
+        # 用 decode 后的字符串找 assistant 段，再 encode 回 token 长度
+        text = tokenizer.decode(ids, skip_special_tokens=False)
+        # 找最后一个 "<|im_start|>assistant\n"
+        marker = "<|im_start|>assistant\n"
+        pos = text.rfind(marker)
+        if pos != -1:
+            ans_start_char = pos + len(marker)
+            # 找对应的 <|im_end|>
+            ans_end_char = text.find("<|im_end|>", ans_start_char)
+            if ans_end_char == -1:
+                ans_end_char = len(text)
+            # 用 tokenizer 编码前缀来定位 token 边界
+            prefix = text[:ans_start_char]
+            answer = text[ans_start_char:ans_end_char]
+            prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+            answer_ids = tokenizer.encode(answer, add_special_tokens=False)
+            # s = len(prefix_ids)
+            # e = s + len(answer_ids)
+            im_end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+            s = len(prefix_ids)
+            e = s + len(answer_ids) + len(im_end_ids)
+            #uo is copilot change
+            for k in range(s, min(e, seq_len)):
+                # forward 用 labels[:,1:]，所以 label[k-1] = ids[k]
+                if k - 1 >= 0:
+                    label[k - 1] = ids[k].item()
+            # for k in range(max(s, 1), min(e, seq_len)):
+            #     # forward compares logits[:, :-1] with labels[:, 1:]
+            #     label[k] = ids[k].item()
+        padded_ids.append(padded)
+        masks.append(mask)
+        labels.append(label)
+
+    return {
+        "input_ids": torch.tensor(padded_ids, dtype=torch.long),
+        "attention_mask": torch.tensor(masks, dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long)
+    }
+
+
+
+# ===================== 4. 训练Lora主函数 =====================
+#device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=0):
+    model = GPT_MODEL(NEW_CONFIG)
+    model.load_state_dict(torch.load(base_weight_path, map_location="cpu"), strict=False)
+    print("✅ 基础模型加载完成")
+    if IS_DDP:
+        device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(local_rank)
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    apply_lora_to_model(model, rank=8, alpha=16, exclude=("out_head"))
+    model.to(device)
+    if IS_DDP:
+        model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
+    model.train()
+
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"✅ LoRA 挂载完成，可训练参数量: {trainable_params:,}")
+
+    dataset = SFTDataset(json_path, tokenizer)
+    # DDP 一定要 DistributedSampler
+    if IS_DDP:
+        train_sampler = DistributedSampler(dataset)
+        dataloader = DataLoader(dataset, batch_size=4, shuffle=False, ccollate_fn=partial(collate_fn_sft, tokenizer=tokenizer), sampler=train_sampler)
+    else:
+        dataloader = DataLoader(dataset, batch_size=4, shuffle=True, collate_fn=partial(collate_fn_sft, tokenizer=tokenizer))
+
+    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=3e-4) #只保留 `requires_grad=True` 的参数
+    scheduler = CosineAnnealingLR(optimizer, T_max=1000, eta_min=3e-5)
+    num_epochs = 20
+    grad_accum_steps = 16  # 原来的accuracy，改名避免歧义
+    start_time = datetime.now()
+    for epoch in range(num_epochs):
+        if IS_DDP:
+            train_sampler.set_epoch(epoch)
+        total_loss = 0.0
+        for step, batch in enumerate(dataloader):
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            labels = batch["labels"].to(device)
+
+            # optimizer.zero_grad()
+            # ========= 训练：不要传 use_cache / past_kv =========
+            outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+            loss = outputs["loss"]
+
+            if torch.isnan(loss) or torch.isinf(loss):
+                print(f"⚠️ Step {step} Loss NaN/Inf，跳过")
+                continue
+
+            loss = loss / grad_accum_steps  # 梯度累积归一化
+            loss.backward()
+
+            if (step + 1) % grad_accum_steps == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+
+            total_loss += loss.item() * grad_accum_steps
+            
+         
+                
+            if (step + 1) % 50 == 0:
+                print(f"Epoch {epoch+1}, Step {step}, Loss: {loss.item() * grad_accum_steps:.4f}")
+                print(f"Time now: {datetime.now()}")
+                print(f"Time spend: {datetime.now() - start_time}")
+            if (len(dataloader) % grad_accum_steps) != 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad() #up copilot add
+
+        avg_loss = total_loss / len(dataloader)
+        print(f"========== Epoch {epoch+1} 完成，平均 Loss: {avg_loss:.4f} ==========")
+
+    # 只 rank0 保存
+    if not IS_DDP or local_rank == 0:
+        if IS_DDP:
+            raw_model = model.module
+        else:
+            raw_model = model
+        lora_state = {k: v for k, v in raw_model.state_dict().items() if "lora" in k}
+        torch.save(lora_state, "lora_sft_weights100eponKV4.pth")
+        print("🎉 LoRA 权重已保存 lora_sft_weights100eponKV4.pth")
+        print(f"Time spend total: {datetime.now() - start_time}")
+
+
+########################## TEST ############################
+
+
+import torch
+
+def load_model_with_lora(base_model_path, lora_path, rank=8):
+    model = GPT_MODEL(NEW_CONFIG)
+
+    base_weights = torch.load(base_model_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(base_weights, strict=True)
+    print("✅ 基础模型加载完成")
+
+    model = apply_lora_to_model(model, rank=rank, alpha=16, exclude=("out_head",))
+
+    lora_weights = torch.load(lora_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(lora_weights, strict=False)
+    print("✅ LoRA 微调权重挂载完成")
+
+    model.to(device)
+    model.eval()
+    return model
+
+def generate_raw(
+    model,
+    tokenizer,
+    prompt,
+    max_new_tokens=512,
+    temperature=0.2,
+    ctx_len=1024,
+    top_k=50,
+    top_p=0.9,
+    repetition_penalty=1.1,
+):
+    model.eval()
+    device = next(model.parameters()).device
+    input_ids = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
+    prompt_len = input_ids.shape[1]
+
+    if prompt_len > ctx_len:
+        input_ids = input_ids[:, -ctx_len:]
+        prompt_len = input_ids.shape[1]
+
+    max_new_tokens = min(max_new_tokens, ctx_len - prompt_len)
+    if max_new_tokens <= 0:
+        return ""
+
+    stop_ids = {
+        token_id
+        for token_id in (
+            tokenizer.eos_token_id,
+            eos_endoftext_id,
+            eos_im_end_id,
+            getattr(tokenizer, "pad_token_id", None),
+        )
+        if token_id is not None
+    }
+    generated = []
+
+    def sample_next(logits, generated_ids):
+        logits = logits.float().clone()
+
+        if repetition_penalty != 1.0 and generated_ids:
+            unique_ids = torch.tensor(
+                list(set(generated_ids)),
+                dtype=torch.long,
+                device=logits.device,
+            )
+            scores = logits[0, unique_ids]
+            logits[0, unique_ids] = torch.where(
+                scores < 0,
+                scores * repetition_penalty,
+                scores / repetition_penalty,
+            )
+
+        if temperature <= 0:
+            return torch.argmax(logits, dim=-1, keepdim=True)
+
+        logits = logits / temperature
+
+        if top_k > 0:
+            k = min(top_k, logits.shape[-1])
+            top_values = torch.topk(logits, k=k, dim=-1).values[:, -1:]
+            logits = logits.masked_fill(logits < top_values, float("-inf"))
+
+        if top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
+            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+            remove = cumulative_probs > top_p
+            remove[..., 1:] = remove[..., :-1].clone()
+            remove[..., 0] = False
+            logits = logits.masked_fill(
+                remove.scatter(1, sorted_indices, remove),
+                float("-inf"),
+            )
+
+        probs = torch.softmax(logits, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
+    with torch.no_grad():
+        out = model(input_ids, use_cache=True)
+        logits = out["logits"][:, -1, :]
+        past_kv = out["past_kv"]
+
+        for step in range(max_new_tokens):
+            next_id = sample_next(logits, generated)
+            if next_id.item() in stop_ids:
+                break
+            generated.append(next_id.item())
+
+            if step == max_new_tokens - 1:
+                break
+
+            out = model(next_id, past_kv=past_kv, use_cache=True)
+            logits = out["logits"][:, -1, :]
+            past_kv = out["past_kv"]
+
+    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+# 使用示例
+# model = GPT_MODEL(NEW_CONFIG).to(device)
+# 加载原始基座权重，不要load lora
+# raw_weight = torch.load("CNLiteral4PLr3e4.pth", map_location=device)
+# model.load_state_dict(raw_weight)
+
+if __name__ == "__main__":
+    print("===== 手搓模型 - LoRA 对话推理（KV Cache） =====")
+    base_model_path = "/kaggle/input/datasets/mangzhang/cnliteralflashkv/cnLiteralFlashAttKV.pth"
+    model = load_model_with_lora(
+        base_model_path=base_model_path,
+        lora_path="/kaggle/working/lora_sft_weights100eponKV4.pth",
+        rank=8,
+    )
+    chat_history = [
+        {"role": "system", "content": "你是一个历史专家"}
+    ]
+
+    while True:
+        q = input("你：")
+        if q == "exit":
+            break
+        if not q.strip():
+            continue
+        print(f"Start_time: {datetime.now()}")
+        chat_history.append({"role": "user", "content": q})
+        prompt = tokenizer.apply_chat_template(
+            chat_history,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        res = generate_raw(
+            model,
+            tokenizer,
+            prompt,
+            max_new_tokens=512,
+            temperature=0.2,
+            ctx_len=1024,
+            top_k=50,
+            top_p=0.9,
+            repetition_penalty=5.1,
+        )
+        chat_history.append({"role": "assistant", "content": res})
+        print("模型：", res)
+        print(f"Start_time: {datetime.now()}")
+
+# 测试代码=====================
