@@ -7,9 +7,7 @@ import os
 
 # kagglehub.dataset_download('<owner>/<dataset-slug>')
 import torch, gc
-gc.collect()
-# torch.cuda.empty_cache() # 👈 强制清空显存碎片
-torch.mps.empty_cache()
+
 #=========================================================
 # os.environ['TF_FORCE_GPU_ALLOW_GROWTH']='true'
 
@@ -47,6 +45,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo  # Python 3.9+
 from rich.console import Console
 console = Console()
+
 # import torch_directml
 
 # 拿到Xe核显设备, 微软的技术使用非Geforce显卡，但是已经停止开发了。
@@ -57,12 +56,18 @@ console = Console()
 # trust_remote_code=True 对于 Qwen 系列通常是必须的，容许加载自定义的 tokenizer 类
 from huggingface_hub.utils import enable_progress_bars
 enable_progress_bars()
+# 外层初始化，只跑一次
+from torch.utils.tensorboard.writer import SummaryWriter
+writer = SummaryWriter(log_dir="./tb_logs")
+
 
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.net"
 tokenizer = AutoTokenizer.from_pretrained(
     # "/kaggle/input/datasets/mangzhang/qwen25tokenizer",
     "Qwen/Qwen2.5-0.5B-Instruct", 
     trust_remote_code=True,
+    cache_dir="./hf_cache",   # 自己指定缓存文件夹
+
     # local_files_onlu=True
 )
 eos_endoftext_id = tokenizer.encode("<|endoftext|>", add_special_tokens=False)[0]
@@ -74,7 +79,7 @@ qwen_vocab_size = len(tokenizer)# 通常是 151,646 或 151,936 左右
 
 GPT_CONFIG_124M = {
     "model": "gpt2",
-    "context_length": 300,
+    "context_length": 512,
     "n_layers": 12,
     "n_heads": 12,
     "emb_dim": 768,
@@ -84,13 +89,13 @@ GPT_CONFIG_124M = {
     "qkv_bias": True
 } #dict
 
-chunk_size_124M = 200 # 每个 batch 大小，根据显存调整。
-max_length_124M = 300 # 最大序列长度，根据显存调整。
+chunk_size_124M = 256 # 每个 batch 大小，根据显存调整。最好是max的一半，兼顾效率和显存
+max_length_124M = 512 # 最大序列长度，根据显存调整。
 base_model_lr = 3e-4 # 基础模型学习率
 base_model_eta_min_lr = 3e-6 # 基础模型最小学习率，用于衰减
 base_model_weight_decay = 0.01 # 基础模型权重衰减
-base_model_train_epochs = 4 # 基础模型训练轮数
-base_model_train_batch_size = 2 # 基础模型训练批次大小
+base_model_train_epochs = 5 # 基础模型训练轮数
+base_model_train_batch_size = 1 # 基础模型训练批次大小
 lora_train_epochs = 20 # LoRA模型训练轮数
 lora_lr = 3e-4 # LoRA模型学习率
 lora_weight_decay = 0.01 # LoRA模型权重衰减
@@ -113,7 +118,7 @@ NEW_CONFIG.update(MODEL_CONFIGS[model_name])
 
 # 数据集路径
 baseModelPreTrainData = "baike/baike_pretrain200K.txt" # 基础模型预训练数据集
-save_baseModelName = "baiKeFlashAttKV.pth" # 基础模型保存路径
+save_baseModelName = "D:/Project/AI/ZeroToTransformer/baike/baiKe200KFlashAttKV.pth" # 基础模型保存路径
 sftTrainData = "baike/baike_sft_train.json" # SFT模型训练数据集
 save_sftModelName = "lora_sft_weightsBaiKeKV4.pth" # SFT模型保存路径
 
@@ -161,10 +166,21 @@ def get_auto_device():
 device = get_auto_device()
 IS_CUDA = device.type == "cuda" # type: ignore
 IS_MPS = device.type == "mps" # type: ignore
-# torch.mps.clear_graph_cache()
-
 print("Auto Device:", device.type) # type: ignore
-print(f"MPS memory: {torch.mps.driver_allocated_memory() / 1024**2:.0f} MB")
+
+if IS_CUDA:
+    print(f"CUDA memory allocated: {torch.cuda.memory_allocated() / 1024**2:.0f} MB")
+    print(f"CUDA memory reserved: {torch.cuda.memory_reserved() / 1024**2:.0f} MB\n")
+    gc.collect()
+    torch.cuda.empty_cache()
+
+if IS_MPS:
+    print(f"MPS driver_allocated_memory: {torch.mps.driver_allocated_memory() / 1024**2:.0f} MB")
+    print(f"MPS current_allocated_memory: {torch.mps.current_allocated_memory() / 1024**2:.0f} MB\n")  
+    gc.collect()
+    torch.mps.empty_cache()
+print(" * " * 50)
+
 
 ################ Memroy check #####################
 import psutil
@@ -198,7 +214,7 @@ def dtcn(dt):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)  # assume naive is UTC
     return dt.astimezone(CN_TZ)
-print(dtcn(datetime.now()))
+print(dtcn(datetime.now()), "\n")
 
 # %% [code] {"jupyter":{"outputs_hidden":false}}
 ############################ FeedForward ############################
@@ -463,7 +479,7 @@ def collate_fn(batch):
         max_length=max_length_124M,
         padding=True,
         return_tensors="pt"
-    ) # 输出input_ids ， attention_mask
+    ) # 输出input_ids ， attention_mask 
    
     input_ids = batch_enc["input_ids"]
     attention_mask = batch_enc["attention_mask"]
@@ -598,7 +614,7 @@ def restore_trainer(resume_dir, optimizer, scheduler, device):
     optimizer.load_state_dict(st["optimizer"])
     scheduler.load_state_dict(st["scheduler"])
     r = st["rng"]
-    random.setstate(r["py"]); np.random.set_state(r["np"])
+    random.setstate(r["py"]); #np.random.set_state(r["np"])
     torch.set_rng_state(r["torch"])
     if r["mps"] and torch.backends.mps.is_available():
         torch.mps.set_rng_state(r["mps"])
@@ -607,11 +623,53 @@ def restore_trainer(resume_dir, optimizer, scheduler, device):
 
 # %% [code] {"jupyter":{"outputs_hidden":false}}
 #Doubao 优化loss
+
+###################### Split to calculate LOSS for memory less ##################################
+
+import torch
+import torch.nn.functional as F
+
+
+def calc_chunked_causal_lm_loss(logits, labels, chunk_size: int = 128, ignore_index: int = -100) -> torch.Tensor | None:
+    if labels is None:
+        return None
+
+    shift_logits = logits[:, :-1, :].contiguous()
+    shift_labels = labels[:, 1:].contiguous()
+
+    # 改成 tensor 零，保证全程是张量
+    total_loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+    valid_tokens = 0
+    seq_len = shift_labels.size(1)
+
+    for i in range(0, seq_len, chunk_size):
+        lg = shift_logits[:, i:i + chunk_size, :].view(-1, shift_logits.size(-1))
+        lb = shift_labels[:, i:i + chunk_size].reshape(-1)
+        chunk_loss = F.cross_entropy(lg, lb, ignore_index=ignore_index, reduction="sum")
+        total_loss = total_loss + chunk_loss
+        valid_tokens += (lb != ignore_index).sum().item()
+
+    if valid_tokens > 0:
+        loss = total_loss / valid_tokens
+    else:
+        raise ValueError("labels 全部为 -100；检查 token ID 和 collate_fn")
+    return loss
+
+
+
+########################################################
+
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 import math
 import torch
 from torch.utils.data import DataLoader
 from datetime import datetime
+import json
+
+def save_loss_to_json(file_path, loss_list):
+    # 直接覆盖写入
+    with open(file_path, "a", encoding="utf-8") as f:
+        json.dump(loss_list, f, ensure_ascii=False, indent=2)
 
 
 def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
@@ -679,9 +737,13 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
             # torch.mps.empty_cache()
             # after = torch.mps.driver_allocated_memory() / 1024**2
             # print(f"[MPS] batch {batch_idx}: before={before:.0f} MB, after={after:.0f} MB")
-            if batch_idx % 5 == 0:
+
+            if batch_idx % 5 == 0 and IS_MPS:
                 gc.collect()
                 torch.mps.empty_cache()
+            if batch_idx % 5 == 0 and IS_CUDA:
+                gc.collect()
+                torch.cuda.empty_cache()
     
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
@@ -694,6 +756,10 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
 
             loss = outputs["loss"]
             # 梯度累积：loss要除以accum
+            # loss = calc_chunked_causal_lm_loss(outputs["logits"], labels, chunk_size=128, ignore_index=-100)
+            # if loss is None:
+            #     raise RuntimeError("loss 是 None，训练必须传入 labels")
+            # assert loss is not None # 二选一避免 None 错误
             loss = loss / accum
             loss.backward()
             # 达到累积步数，才更新参数、步进scheduler
@@ -702,9 +768,19 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                
+                # ✅ 这里记录！gstep 是真正的参数更新步数 Tensrboard
+                writer.add_scalar("train/loss", loss.item() * accum, gstep)
+                writer.add_scalar("train/lr", scheduler.get_last_lr()[0], gstep)
+                
                 gstep += 1  # ✅ 全局【更新步数】+1，这个就是给scheduler用的gstep
-                if (gstep + 1) % 100 == 0:
-                    loss_data.append(f" | {loss.item()*accum:.4f}")
+                if (gstep + 1) % 10 == 0:
+                    rec = {
+                        "gstep": gstep,
+                        "loss": loss.item() * accum,
+                        "lr": scheduler.get_last_lr()[0]
+                    }
+                    loss_data.append(rec)
                 # ========== 日志、保存、验证 都用 gstep ==========
                 if (gstep + 1) % 5 == 0:
                     mem_Check()
@@ -712,7 +788,8 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
                     print(f"✅✅✅*********** epoch={epoch}  lr={optimizer.param_groups[0]['lr']:.2e}  **************")
                     print(f"🚒🚒🚒========== 第 gstep:{gstep} 轮训练完成！ TimeSpend {datetime.now() - start_time}==========\n")
                 if (gstep + 1) % 400 == 0:
-                    print(f"📊📊📊📊📊📊📊📊📊📊📊📊📊Loss Data: {''.join(loss_data)} |  📊📊📊📊📊📊📊📊📊📊📊📊📊 \n")
+                    save_loss_to_json("loss_log.json", loss_data)
+                    print("📊📊📊📊📊📊📊📊📊📊📊📊📊 Loss data wrote to loss_log.json file.📊📊📊📊📊📊📊📊📊📊📊📊📊\n")
 
 
                     # print(f"GPU0 peak: {torch.cuda.max_memory_allocated(0)/1024**3:.2f} GB")
@@ -724,7 +801,7 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
 
 
                 # 按需在这里加保存、验
-                if (gstep + 1) % 500 == 0:
+                if (gstep + 1) % 2000 == 0:
                         ckpt_path = os.path.join(CKPT_DIR, f"gstep_{gstep}")
                         save_ckpt(model, optimizer, scheduler, gstep, epoch, step_in_epoch,
                                 path=ckpt_path,
@@ -741,6 +818,9 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
         step_in_epoch += 1
 
         print(f"****&&&&&&&&&&&&& 第 epoch: {epoch} 轮训练彻底完成！ TimeSpend {datetime.now() - start_time} &&&&&&&&&&&&&&&&&****")
+    
+    writer.close()
+
 
 # %% [code] {"jupyter":{"outputs_hidden":false}}
 ############################Log status############################
@@ -853,7 +933,7 @@ def save_model():
     
  # 1. 获取当前时间戳（比如 20261113_153022）
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    file_name = f"baseModel_Baike200KFlashAttKV1.pth"
+    file_name = f"baseModel_Baike200KFlashAttKV2.pth"
     if os.path.exists(file_name):
         os.remove(file_name)
         print(f"旧的 {file_name} 已删除。")
@@ -1021,7 +1101,7 @@ def collate_fn_sft(batch, tokenizer):
 # ===================== 4. 训练Lora主函数 =====================
 #device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=0):
+def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=0, num_epochs=30):
     model = GPT_MODEL(NEW_CONFIG)
     model.load_state_dict(torch.load(base_weight_path, map_location="cpu"), strict=False)
     print("✅ 基础模型加载完成")
@@ -1053,7 +1133,7 @@ def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=
 
     optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=3e-4) # type: ignore
     scheduler = CosineAnnealingLR(optimizer, T_max=1000, eta_min=3e-5) # type: ignore
-    num_epochs = 20
+    num_epochs = num_epochs
     grad_accum_steps = 16  # 原来的accuracy，改名避免歧义
     start_time = datetime.now()
     for epoch in range(num_epochs):
@@ -1101,15 +1181,15 @@ def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=
         print(f"========== Epoch {epoch+1} 完成，平均 Loss: {avg_loss:.4f} ==========")
 
     # 只 rank0 保存
-    if not IS_DDP or local_rank == 0:
-        if IS_DDP:
-            raw_model = model.module
-        else:
-            raw_model = model
-        lora_state = {k: v for k, v in raw_model.state_dict().items() if "lora" in k}
-        torch.save(lora_state, "lora_sft_weights100eponKV4.pth")
-        print("🎉 LoRA 权重已保存 lora_sft_weights100eponKV4.pth")
-        print(f"Time spend total: {datetime.now() - start_time}")
+    # if not IS_DDP or local_rank == 0:
+    #     if IS_DDP:
+    #         raw_model = model.module
+    #     else:
+        raw_model = model
+    lora_state = {k: v for k, v in raw_model.state_dict().items() if "lora" in k} # type: ignore
+    torch.save(lora_state, "lora_sft_weightsBaike200kKV4.pth")
+    print("🎉 LoRA 权重已保存 lora_sft_weightsBaike200kKV4.pth")
+    print(f"Time spend total: {datetime.now() - start_time}")
 
 
 
@@ -1118,6 +1198,102 @@ if train_loraSW:
     train_lora(sftTrainData, save_baseModelName, tokenizer, IS_DDP=False, local_rank=0)
 ########################## TEST ############################
 
+# def train_one_epoch(epoch_id, model, dataloader, optimizer, scheduler, device, grad_accum_steps, IS_DDP, train_sampler):
+#     if IS_DDP:
+#         train_sampler.set_epoch(epoch_id)
+
+#     total_loss = 0.0
+#     leftover_grad = False
+
+#     for step, batch in enumerate(dataloader):
+#         input_ids = batch["input_ids"].to(device)
+#         attention_mask = batch["attention_mask"].to(device)
+#         labels = batch["labels"].to(device)
+
+#         outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+#         loss = outputs["loss"]
+
+#         if torch.isnan(loss) or torch.isinf(loss):
+#             print(f"⚠️ Epoch {epoch_id+1} Step {step}, Loss NaN/Inf，跳过，清零梯度")
+#             optimizer.zero_grad(set_to_none=True)
+#             continue
+
+#         loss = loss / grad_accum_steps
+#         loss.backward()
+#         leftover_grad = True
+
+#         total_loss += loss.item() * grad_accum_steps
+
+#         if (step + 1) % grad_accum_steps == 0:
+#             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+#             optimizer.step()
+#             scheduler.step()
+#             optimizer.zero_grad(set_to_none=True)
+#             leftover_grad = False
+
+#         if (step + 1) % 50 == 0:
+#             print("=" * 30)
+#             print(f"Epoch {epoch_id+1}, Step {step}, Loss: {loss.item() * grad_accum_steps:.4f}")
+#             print(f"Time now: {datetime.now()}\n")
+
+#     # 处理末尾不足累积步数的残留梯度
+#     if leftover_grad:
+#         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+#         optimizer.step()
+#         scheduler.step()
+#         optimizer.zero_grad(set_to_none=True)
+
+#     avg_loss = total_loss / len(dataloader)
+#     print(f"========== Epoch {epoch_id+1} 完成，平均 Loss: {avg_loss:.4f} ==========")
+#     return avg_loss
+
+# ========= 外层主逻辑 =========
+# 预先定义好这些变量
+# IS_DDP, local_rank, device, grad_accum_steps, CKPT_DIR, save_sftModelName
+# start_time, optimizer, scheduler, model, dataloader, train_sampler
+def train_lora_interactive(num_epochs=10):
+    start_time = datetime.now()
+    epoch_id = 0
+    # 先跑完预设轮数
+    for _ in range(num_epochs):
+        train_lora(sftTrainData, save_baseModelName, tokenizer, IS_DDP=False, local_rank=0, num_epochs=num_epochs)
+        epoch_id += 1
+
+    # 然后交互式追加
+    epoch_id = 0
+    while True:
+        add = 0
+        # if not IS_DDP or local_rank == 0:
+        raw = input("How many epochs do you want to add ?(0 for save & exit): ").strip()
+        try:
+            add = int(raw)
+        except ValueError:
+            add = 0
+
+        # DDP 同步追加数量
+        if IS_DDP:
+            add_tensor = torch.tensor(add, device=device)
+            torch.distributed.broadcast(add_tensor, src=0)
+            add = int(add_tensor.item())
+
+        if add <= 0:
+            print("🛑 结束训练，准备保存")
+            break
+
+        for _ in range(add):
+            train_lora(sftTrainData, save_baseModelName, tokenizer, IS_DDP=False, local_rank=0, num_epochs=num_epochs)
+            epoch_id += 1
+
+    # 最后保存 LoRA，仅 rank 0
+    # if not IS_DDP or local_rank == 0:
+    raw_model = model.module if IS_DDP else model
+    lora_state = {k: v for k, v in raw_model.state_dict().items() if "lora" in k} # type: ignore
+    torch.save(lora_state, save_sftModelName)
+    print(f"🎉 LoRA 权重已保存 {save_sftModelName}")
+    print(f"Time spend total: {datetime.now() - start_time}\n")
+
+
+############################################################
 
 import torch
 

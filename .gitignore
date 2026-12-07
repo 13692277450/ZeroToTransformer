@@ -22,3 +22,7 @@ OnlineRetail-llama3.2-sft.pth
 *.pth
 /checkpoints
 /txtToImage
+/tb_logs
+*.pub
+macPasskey
+=
