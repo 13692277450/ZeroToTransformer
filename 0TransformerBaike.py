@@ -39,6 +39,7 @@ from rich.logging import RichHandler
 # os.environ["HF_ENDPOINT"] = "https://hf-mirror.net"
 # os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
 # 设置http超时
+import argparse
 from transformers import AutoTokenizer
 import torch.nn.functional as F
 from datetime import datetime, timezone, timedelta
@@ -96,8 +97,8 @@ base_model_eta_min_lr = 3e-6 # 基础模型最小学习率，用于衰减
 base_model_weight_decay = 0.01 # 基础模型权重衰减
 base_model_train_epochs = 5 # 基础模型训练轮数
 base_model_train_batch_size = 1 # 基础模型训练批次大小
-lora_train_epochs = 20 # LoRA模型训练轮数
-lora_lr = 3e-4 # LoRA模型学习率
+lora_train_epochs = 40 # LoRA模型训练轮数
+lora_lr = 2e-4 # LoRA模型学习率
 lora_weight_decay = 0.01 # LoRA模型权重衰减
 CKPT_DIR = "ckpt"
 ckpt_root = "ckpt"
@@ -116,18 +117,61 @@ model_name = "gpt2-small (124M)"
 NEW_CONFIG = GPT_CONFIG_124M.copy()
 NEW_CONFIG.update(MODEL_CONFIGS[model_name])
 
+
 # 数据集路径
 baseModelPreTrainData = "baike/baike_pretrain200K.txt" # 基础模型预训练数据集
-save_baseModelName = "D:/Project/AI/ZeroToTransformer/baike/baiKe200KFlashAttKV.pth" # 基础模型保存路径
+save_baseModelName = "baiKeFlashAttKV.pth" # 基础模型保存路径
 sftTrainData = "baike/baike_sft_train.json" # SFT模型训练数据集
 save_sftModelName = "lora_sft_weightsBaiKeKV4.pth" # SFT模型保存路径
 
+
+#################### Argparse ############################
+def get_args():
+    parser = argparse.ArgumentParser(description="Traing Model")
+    parser.add_argument("--train_baseModel", action="store_true", help="Train the base model: --train_baseModel")
+    parser.add_argument("--train_loraSW", action="store_true", help="Train the LoRA model: --train_loraSW")
+    parser.add_argument("--test_Chat", action="store_true", help="Test the Chat model: --test_Chat")
+    parser.add_argument("--test_Chat2", action="store_true", help="Test the Chat model 2: --test_Chat2")
+    parser.add_argument("--diagnostic", action="store_true", help="Diagnostic the model: --diagnostic")
+    
+    parser.add_argument("--save_baseModelName", type=str, default=save_baseModelName, help="Path to save the base model: --save_baseModelName")
+    parser.add_argument("--save_sftModelName", type=str, default=save_sftModelName, help="Path to save the SFT model: --save_sftModelName")
+    parser.add_argument("--baseModelPreTrainData", type=str, default=baseModelPreTrainData, help="Path to the base model pretrain data: --baseModelPreTrainData")
+    parser.add_argument("--sftTrainData", type=str, default=sftTrainData, help="Path to the SFT model train data: --sftTrainData")
+    return parser.parse_args()
+def print_boxed_args(args, title="TRAIN CONFIG"):
+    data = vars(args)
+    lines = [f"{k}: {v}" for k, v in data.items()]
+
+    title_line = f" {title} "
+    max_len = max([len(line) for line in lines] + [len(title_line)])
+
+    border = "+" + "-" * (max_len + 2) + "+"
+    print(border)
+    print(f"| {title_line.center(max_len)} |")
+    print(border)
+    for line in lines:
+        print(f"| {line.ljust(max_len)} |")
+    print(border)
+    print("\n")
+    
+args = get_args()
+print_boxed_args(args)
+
+###########################################################
+
+# 数据集路径
+baseModelPreTrainData = args.baseModelPreTrainData # 基础模型预训练数据集
+save_baseModelName = args.save_baseModelName # 基础模型保存路径
+sftTrainData = args.sftTrainData # SFT模型训练数据集
+save_sftModelName = args.save_sftModelName # SFT模型保存路径
+
 # 训练开关
-train_loraSW = False # 是否训练LoRA模型
-train_baseModel = True # 是否训练基础模型
-test_Chat = False # 是否测试Chat模型
-test_Chat2 = False # 是否测试Chat模型2
-diagnostic = False # 是否诊断模型   
+train_loraSW = args.train_loraSW # 是否训练LoRA模型
+train_baseModel = args.train_baseModel # 是否训练基础模型
+test_Chat = args.test_Chat # 是否测试Chat模型
+test_Chat2 = args.test_Chat2 # 是否测试Chat模型2
+diagnostic = args.diagnostic # 是否诊断模型   
 
 
 
@@ -142,7 +186,6 @@ diagnostic = False # 是否诊断模型
     
 
 # %% [code] {"jupyter":{"outputs_hidden":false}}
-
 
 ################################ GPU MPS ##########################################3333
 
@@ -789,7 +832,9 @@ def train_dataTxt(model, device, train_dataset, resume_dir=None, local_rank=0):
                     print(f"🚒🚒🚒========== 第 gstep:{gstep} 轮训练完成！ TimeSpend {datetime.now() - start_time}==========\n")
                 if (gstep + 1) % 400 == 0:
                     save_loss_to_json("loss_log.json", loss_data)
-                    print("📊📊📊📊📊📊📊📊📊📊📊📊📊 Loss data wrote to loss_log.json file.📊📊📊📊📊📊📊📊📊📊📊📊📊\n")
+                    print("📊📊📊 Loss data wrote to loss_log.json file.📊📊📊\n")
+                    print(f"🦜🦜🦜 gstep={gstep}, loss={loss.item() * accum:.4f}, lr={scheduler.get_last_lr()[0]:.6e}\n")
+
 
 
                     # print(f"GPU0 peak: {torch.cuda.max_memory_allocated(0)/1024**3:.2f} GB")
@@ -1100,6 +1145,10 @@ def collate_fn_sft(batch, tokenizer):
 
 # ===================== 4. 训练Lora主函数 =====================
 #device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def save_loss_to_json_lora(file_path, loss_list):
+    # 直接覆盖写入
+    with open(file_path, "a", encoding="utf-8") as f:
+        json.dump(loss_list, f, ensure_ascii=False, indent=2)
 
 def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=0, num_epochs=30):
     model = GPT_MODEL(NEW_CONFIG)
@@ -1136,7 +1185,9 @@ def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=
     num_epochs = num_epochs
     grad_accum_steps = 16  # 原来的accuracy，改名避免歧义
     start_time = datetime.now()
-    for epoch in range(num_epochs):
+    loss_data = []
+    gstep = 0
+    for epoch in range(num_epochs):        
         if IS_DDP:
             train_sampler.set_epoch(epoch) # type: ignore
         total_loss = 0.0
@@ -1162,20 +1213,35 @@ def train_lora(json_path, base_weight_path, tokenizer, IS_DDP=False, local_rank=
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                gstep += 1  # 记录全局步数
+                writer.add_scalar("train/loss", loss.item() * grad_accum_steps, gstep)
+                writer.add_scalar("train/lr", scheduler.get_last_lr()[0], gstep)                            
 
             total_loss += loss.item() * grad_accum_steps
-            
-         
-                
-            if (step + 1) % 50 == 0:
-                print(f"Epoch {epoch+1}, Step {step}, Loss: {loss.item() * grad_accum_steps:.4f}")
-                print(f"Time now: {datetime.now()}")
-                print(f"Time spend: {datetime.now() - start_time}")
-            if (len(dataloader) % grad_accum_steps) != 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad() #up copilot add
+           
+            if (step + 1) % 10 == 0:
+                            rec = {
+                                "step": step,
+                                "loss": loss.item() * grad_accum_steps,
+                                "lr": scheduler.get_last_lr()[0]
+                            }
+                            loss_data.append(rec)
+            # ========== 日志、保存、验证 都用 step ==========
+            if (step + 1) % 20 == 0:
+                mem_Check()
+                print(f"⏰⏰⏰Time now is ---- , {datetime.now()} , Train Loss: {loss.item()*grad_accum_steps:.4f}, outputs[loss].item() Loss: {outputs['loss'].item():.4f}")
+                print(f"✅✅✅*********** epoch={epoch}  lr={optimizer.param_groups[0]['lr']:.2e}  **************")
+                print(f"🚒🚒🚒========== 第 step:{step} 轮训练完成！ TimeSpend {datetime.now() - start_time}==========\n")
+            if (step + 1) % 400 == 0:
+                save_loss_to_json_lora("loss_log_lora.json", loss_data)
+                print("📊📊📊 Loss data wrote to loss_log_lora.json file.📊📊📊\n")
+                print(f"🦜🦜🦜 step={step}, loss={loss.item() * grad_accum_steps:.4f}, lr={scheduler.get_last_lr()[0]:.6e}\n")
+
+        if (len(dataloader) % grad_accum_steps) != 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad() #up copilot add
 
         avg_loss = total_loss / len(dataloader)
         print(f"========== Epoch {epoch+1} 完成，平均 Loss: {avg_loss:.4f} ==========")

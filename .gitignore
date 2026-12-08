@@ -26,3 +26,8 @@ OnlineRetail-llama3.2-sft.pth
 *.pub
 macPasskey
 =
+loss_log.json
+loss_log.json
+loss_log7999.json
+loss_logTotal.json
+loss_log.json
